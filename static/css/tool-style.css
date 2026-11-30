@@ -232,3 +232,34 @@ input[type="text"], input[type="date"] { width:100%; padding:6px;  border:1px so
   background: linear-gradient(135deg, #fff 45%, #d33 45%, #d33 55%, #fff 55%);
 }
 .color-swatch.selected { outline: 2px solid #007bff; outline-offset: 2px; }
+
+.format-toolbar { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; }
+.format-btn {
+  min-width: 26px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid #ccc;
+  background: #f8f8f8;
+  color: #333;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.format-btn:hover { background: #eee; }
+.format-btn.active { background: #563838; border-color: #563838; color: #fff; }
+
+.rich-editor {
+  width: 100%;
+  min-height: 70px;
+  padding: 6px;
+  border: 1px solid #ccc;
+  background: #fff;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+  outline: none;
+}
+.rich-editor:focus { border-color: #007bff; }
+.rich-editor-header { min-height: 0; font-weight: 600; font-size: 1.1rem; }
+.rich-editor.is-empty::before { content: attr(data-placeholder); color: #999; pointer-events: none; }
+.rich-editor a { color: #2255aa; text-decoration: underline; }
