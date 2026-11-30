@@ -128,11 +128,11 @@
 
       if (trimmed.match(/^<p[\s>]/)) {
         const content = trimmed.replace(/^<p[^>]*>/, '').replace(/<\/p>$/, '').trim();
-        elements.push({ id: nextId(), type: 'paragraph', content: unescHtml(content), imageData: '', styles: parseOpeningTagStyle(trimmed), caption: '' });
+        elements.push({ id: nextId(), type: 'paragraph', content: sanitizeInline(content), imageData: '', styles: parseOpeningTagStyle(trimmed), caption: '' });
 
       } else if (trimmed.match(/^<h[1-3][\s>]/)) {
         const content = trimmed.replace(/^<h[1-3][^>]*>/, '').replace(/<\/h[1-3]>$/, '').trim();
-        elements.push({ id: nextId(), type: 'header', content: unescHtml(content), imageData: '', styles: parseOpeningTagStyle(trimmed), caption: '' });
+        elements.push({ id: nextId(), type: 'header', content: sanitizeInline(content), imageData: '', styles: parseOpeningTagStyle(trimmed), caption: '' });
 
       } else if (trimmed.startsWith('<figure') || trimmed.startsWith('<img')) {
         elements.push(parseImageBlock(trimmed));
@@ -142,7 +142,7 @@
         // <p> split by inner blank lines; drop its trailing closing tag.
         const content = trimmed.replace(/\s*<\/[a-z]+>\s*$/i, '').trim();
         if (content) {
-          elements.push({ id: nextId(), type: 'paragraph', content: unescHtml(content), imageData: '', styles: {}, caption: '' });
+          elements.push({ id: nextId(), type: 'paragraph', content: sanitizeInline(content), imageData: '', styles: {}, caption: '' });
         }
       }
     }
@@ -318,8 +318,11 @@
 
       const rightControls = document.createElement('div');
       rightControls.style.display = 'flex';
+      rightControls.style.flexWrap = 'wrap';
+      rightControls.style.justifyContent = 'flex-end';
       rightControls.style.gap = '6px';
 
+      let inputEl;
       if (el.type === 'image') {
         const styleBtn = document.createElement('button');
         styleBtn.className = 'element-style';
@@ -327,7 +330,9 @@
         styleBtn.addEventListener('click', () => openImageStylePanel(el.id));
         rightControls.appendChild(styleBtn);
       } else {
-        rightControls.appendChild(createColorPicker(el));
+        inputEl = createRichEditor(el);
+        rightControls.appendChild(createFormatToolbar(el, inputEl));
+        rightControls.appendChild(createColorPicker(el, inputEl));
       }
 
       const removeBtn = document.createElement('button');
@@ -340,21 +345,7 @@
       header.appendChild(rightControls);
       wrapper.appendChild(header);
 
-      let inputEl;
-      if (el.type === 'paragraph') {
-        inputEl = document.createElement('textarea');
-        inputEl.placeholder = 'Enter paragraph text';
-        inputEl.value = el.content || '';
-        inputEl.style.color = el.styles.color || '';
-        inputEl.addEventListener('input', (ev) => updateElement(el.id, ev.target.value));
-      } else if (el.type === 'header') {
-        inputEl = document.createElement('input');
-        inputEl.type = 'text';
-        inputEl.placeholder = 'Enter header text';
-        inputEl.value = el.content || '';
-        inputEl.style.color = el.styles.color || '';
-        inputEl.addEventListener('input', (ev) => updateElement(el.id, ev.target.value));
-      } else if (el.type === 'image') {
+      if (el.type === 'image') {
         const imageContainer = document.createElement('div');
         imageContainer.className = 'image-input-container';
 
@@ -466,7 +457,7 @@
     }
   }
 
-  function createColorPicker(el) {
+  function createColorPicker(el, editor) {
     const picker = document.createElement('div');
     picker.className = 'color-picker';
 
@@ -476,13 +467,265 @@
       swatch.type = 'button';
       swatch.className = 'color-swatch' + (value ? '' : ' color-swatch-default');
       if (value) swatch.style.backgroundColor = value;
-      swatch.title = value ? `${name} (${value})` : 'Default color';
+      swatch.title = (value ? `${name} (${value})` : 'Default color') + ' (selected text, or whole block if nothing is selected)';
       swatch.setAttribute('aria-label', swatch.title);
       if (value.toUpperCase() === current) swatch.classList.add('selected');
-      swatch.addEventListener('click', () => setTextColor(el.id, value));
+      // Keep the text selection when the swatch is clicked.
+      swatch.addEventListener('mousedown', (ev) => ev.preventDefault());
+      swatch.addEventListener('click', () => applyColor(el, editor, value));
       picker.appendChild(swatch);
     });
     return picker;
+  }
+
+  function applyColor(el, editor, color) {
+    if (!selectionIn(editor, true)) {
+      setTextColor(el.id, color);
+      return;
+    }
+    document.execCommand('styleWithCSS', false, false);
+    document.execCommand('foreColor', false, color || CLEAR_COLOR);
+    syncEditor(el, editor);
+    // Swap the placeholder color out of the editor too.
+    if (!color) editor.innerHTML = el.content;
+  }
+
+  // ----- Rich text (inline formatting) -----
+
+  const FORMAT_BUTTONS = [
+    { cmd: 'bold', label: 'B', title: 'Bold (Ctrl+B)', style: 'font-weight:700' },
+    { cmd: 'italic', label: 'I', title: 'Italic (Ctrl+I)', style: 'font-style:italic' },
+    { cmd: 'underline', label: 'U', title: 'Underline (Ctrl+U)', style: 'text-decoration:underline' },
+    { cmd: 'strikeThrough', label: 'S', title: 'Strikethrough', style: 'text-decoration:line-through' },
+    { cmd: 'superscript', label: 'x²', title: 'Superscript' },
+    { cmd: 'subscript', label: 'x₂', title: 'Subscript' },
+    { cmd: 'link', label: 'Link', title: 'Add or remove link (Ctrl+K)' },
+    { cmd: 'clear', label: 'Clear', title: 'Clear formatting on selected text' },
+  ];
+  const STATEFUL_CMDS = ['bold', 'italic', 'underline', 'strikeThrough', 'superscript', 'subscript'];
+
+  // Stand-in color for "Default"; the sanitizer drops it, leaving the text uncolored.
+  const CLEAR_COLOR = '#010203';
+
+  function createRichEditor(el) {
+    const editor = document.createElement('div');
+    editor.className = 'rich-editor rich-editor-' + el.type;
+    editor.contentEditable = 'true';
+    editor.setAttribute('role', 'textbox');
+    editor.dataset.placeholder = el.type === 'header' ? 'Enter header text' : 'Enter paragraph text';
+    if (el.type === 'paragraph') editor.setAttribute('aria-multiline', 'true');
+    editor.innerHTML = el.content || '';
+    editor.style.color = el.styles.color || '';
+    toggleEmpty(editor);
+
+    editor.addEventListener('input', () => syncEditor(el, editor));
+    editor.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        if (el.type === 'paragraph') document.execCommand('insertLineBreak');
+      } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+        ev.preventDefault();
+        runFormat('link', el, editor);
+      }
+    });
+    // Paste as plain text so outside styles don't sneak in.
+    editor.addEventListener('paste', (ev) => {
+      ev.preventDefault();
+      let text = (ev.clipboardData || window.clipboardData).getData('text/plain') || '';
+      text = text.replace(/\r\n?/g, '\n');
+      if (el.type === 'header') text = text.replace(/\n+/g, ' ');
+      document.execCommand('insertText', false, text);
+    });
+    // Block drag-reorder while selecting text inside the editor.
+    editor.addEventListener('mousedown', () => {
+      const wrapper = editor.closest('.element');
+      if (wrapper) wrapper.draggable = false;
+    });
+    editor.addEventListener('mouseup', () => {
+      const wrapper = editor.closest('.element');
+      if (wrapper) wrapper.draggable = true;
+    });
+    editor.addEventListener('dragstart', (ev) => ev.stopPropagation());
+    return editor;
+  }
+
+  function createFormatToolbar(el, editor) {
+    const bar = document.createElement('div');
+    bar.className = 'format-toolbar';
+    FORMAT_BUTTONS.forEach(({ cmd, label, title, style }) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'format-btn';
+      btn.dataset.cmd = cmd;
+      btn.textContent = label;
+      btn.title = title;
+      btn.setAttribute('aria-label', title);
+      if (style) btn.style.cssText = style;
+      btn.addEventListener('mousedown', (ev) => ev.preventDefault());
+      btn.addEventListener('click', () => runFormat(cmd, el, editor));
+      bar.appendChild(btn);
+    });
+    editor._toolbar = bar;
+    return bar;
+  }
+
+  function runFormat(cmd, el, editor) {
+    if (!selectionIn(editor)) editor.focus();
+    document.execCommand('styleWithCSS', false, false);
+
+    if (cmd === 'link') {
+      const sel = window.getSelection();
+      const range = sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+      const existing = closestInEditor(range && range.startContainer, 'A', editor);
+      if (existing && !(range && !range.collapsed && !existing.contains(range.endContainer))) {
+        // Inside a link: unwrap it.
+        existing.replaceWith(...existing.childNodes);
+      } else {
+        if (!range || range.collapsed) {
+          alert('Select the text you want to turn into a link first.');
+          return;
+        }
+        const input = prompt('Link URL (e.g. https://example.com):', 'https://');
+        const href = safeHref(input);
+        if (!href) return;
+        editor.focus();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand('createLink', false, href);
+      }
+    } else if (cmd === 'clear') {
+      document.execCommand('removeFormat');
+      document.execCommand('unlink');
+    } else {
+      document.execCommand(cmd);
+    }
+    syncEditor(el, editor);
+    updateToolbarState();
+  }
+
+  function syncEditor(el, editor) {
+    toggleEmpty(editor);
+    updateElement(el.id, sanitizeInline(editor.innerHTML));
+  }
+
+  function toggleEmpty(editor) {
+    editor.classList.toggle('is-empty', !editor.textContent.trim() && !editor.querySelector('img'));
+  }
+
+  function selectionIn(editor, requireRange = false) {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return false;
+    if (requireRange && sel.isCollapsed) return false;
+    return editor.contains(sel.getRangeAt(0).commonAncestorContainer);
+  }
+
+  function closestInEditor(node, tagName, editor) {
+    while (node && node !== editor) {
+      if (node.nodeType === Node.ELEMENT_NODE && node.tagName === tagName) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+
+  function updateToolbarState() {
+    document.querySelectorAll('.format-btn.active').forEach(b => b.classList.remove('active'));
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return;
+    let node = sel.anchorNode;
+    const editor = node && (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest('.rich-editor');
+    if (!editor || !editor._toolbar) return;
+    STATEFUL_CMDS.forEach(cmd => {
+      let on = false;
+      try { on = document.queryCommandState(cmd); } catch (_) {}
+      const btn = editor._toolbar.querySelector(`[data-cmd="${cmd}"]`);
+      if (btn && on) btn.classList.add('active');
+    });
+    const linkBtn = editor._toolbar.querySelector('[data-cmd="link"]');
+    if (linkBtn && closestInEditor(node, 'A', editor)) linkBtn.classList.add('active');
+  }
+  document.addEventListener('selectionchange', updateToolbarState);
+
+  // Whitelist inline markup; everything else is unwrapped to plain text.
+  const INLINE_TAGS = {
+    B: 'strong', STRONG: 'strong', I: 'em', EM: 'em', U: 'u', INS: 'u',
+    S: 's', STRIKE: 's', DEL: 's', SUP: 'sup', SUB: 'sub',
+  };
+
+  function sanitizeInline(html) {
+    const doc = new DOMParser().parseFromString(`<body>${html || ''}</body>`, 'text/html');
+    return serializeInline(doc.body).replace(/^(?:\s|<br>)+|(?:\s|<br>)+$/g, '');
+  }
+
+  function serializeInline(node) {
+    let out = '';
+    node.childNodes.forEach(child => {
+      if (child.nodeType === Node.TEXT_NODE) {
+        out += escHtml(child.nodeValue.replace(/ /g, ' '));
+        return;
+      }
+      if (child.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = child.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE') return;
+      if (tag === 'BR') { out += '<br>'; return; }
+
+      let inner = serializeInline(child);
+      if (tag === 'DIV' || tag === 'P') {
+        if (out && !out.endsWith('<br>')) out += '<br>';
+        out += inner;
+        return;
+      }
+      if (!inner) return;
+
+      if (tag === 'A') {
+        const href = safeHref(child.getAttribute('href'));
+        if (href) inner = `<a href="${escHtml(href)}">${inner}</a>`;
+      } else if (INLINE_TAGS[tag]) {
+        const t = INLINE_TAGS[tag];
+        inner = `<${t}>${inner}</${t}>`;
+      }
+
+      // Browsers sometimes express formatting as CSS on spans.
+      const st = child.style;
+      if (st) {
+        if (/^(bold|[6-9]00)$/.test(st.fontWeight) && !INLINE_TAGS[tag]) inner = `<strong>${inner}</strong>`;
+        if (st.fontStyle === 'italic' && !INLINE_TAGS[tag]) inner = `<em>${inner}</em>`;
+        const deco = `${st.textDecorationLine || ''} ${st.textDecoration || ''}`;
+        if (/underline/.test(deco) && tag !== 'U') inner = `<u>${inner}</u>`;
+        if (/line-through/.test(deco) && !['S', 'STRIKE', 'DEL'].includes(tag)) inner = `<s>${inner}</s>`;
+      }
+      const color = normalizeColor(tag === 'FONT' ? child.getAttribute('color') : '') || normalizeColor(st && st.color);
+      if (color) inner = `<span style="color: ${color}">${inner}</span>`;
+
+      out += inner;
+    });
+    return out;
+  }
+
+  function normalizeColor(value) {
+    const v = String(value || '').trim();
+    let hex = '';
+    if (/^#[0-9a-f]{6}$/i.test(v)) {
+      hex = v;
+    } else if (/^#[0-9a-f]{3}$/i.test(v)) {
+      hex = '#' + v.slice(1).split('').map(c => c + c).join('');
+    } else {
+      const m = v.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*[\d.]+\s*)?\)$/i);
+      if (m) hex = '#' + m.slice(1, 4).map(n => Math.min(255, +n).toString(16).padStart(2, '0')).join('');
+    }
+    hex = hex.toUpperCase();
+    return hex === CLEAR_COLOR.toUpperCase() ? '' : hex;
+  }
+
+  function safeHref(value) {
+    let v = String(value || '').trim();
+    if (!v || v === 'https://') return '';
+    if (/^(https?:|mailto:)/i.test(v) || /^[\/#]/.test(v)) return v;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(v)) return ''; // javascript:, data:, etc.
+    return 'https://' + v;
+  }
+
+  function hasText(html) {
+    return /\S/.test(String(html || '').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' '));
   }
 
   function setTextColor(id, color) {
@@ -611,10 +854,10 @@
 
     let content = '';
     elements.forEach(el => {
-      if (el.type === 'paragraph' && el.content.trim()) {
-        content += `<p${colorAttr(el)}>${escHtml(el.content)}</p>\n\n`;
-      } else if (el.type === 'header' && el.content.trim()) {
-        content += `<h1${colorAttr(el)}>${escHtml(el.content)}</h1>\n\n`;
+      if (el.type === 'paragraph' && hasText(el.content)) {
+        content += `<p${colorAttr(el)}>${sanitizeInline(el.content)}</p>\n\n`;
+      } else if (el.type === 'header' && hasText(el.content)) {
+        content += `<h1${colorAttr(el)}>${sanitizeInline(el.content)}</h1>\n\n`;
       } else if (el.type === 'image' && el.content.trim()) {
         const styleAttr = stylesToInline(el.styles);
         const img = `<img src="{{ site.baseUrl }}static/images/${escHtml(el.content)}" style="${escHtml(styleAttr)}">`;
@@ -715,14 +958,14 @@
     imageCol.className = 'post-image-col';
 
     elements.forEach(el => {
-      if (el.type === 'paragraph' && el.content.trim()) {
+      if (el.type === 'paragraph' && hasText(el.content)) {
         const p = document.createElement('p');
-        p.textContent = el.content;
+        p.innerHTML = sanitizeInline(el.content);
         if (el.styles.color) p.style.color = el.styles.color;
         textCol.appendChild(p);
-      } else if (el.type === 'header' && el.content.trim()) {
+      } else if (el.type === 'header' && hasText(el.content)) {
         const h1 = document.createElement('h1');
-        h1.textContent = el.content;
+        h1.innerHTML = sanitizeInline(el.content);
         if (el.styles.color) h1.style.color = el.styles.color;
         textCol.appendChild(h1);
       } else if (el.type === 'image' && (el.imageData || el.content.trim())) {

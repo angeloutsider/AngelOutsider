@@ -188,3 +188,7 @@ body {
     margin-top: 110px;
   }
 }
+.post-content a {
+  color: inherit;
+  text-decoration: underline;
+}
